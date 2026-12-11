@@ -3,13 +3,14 @@ import { cardLabel, rankOf, suitOf, type Card } from "../engine/cards";
 import { KNOCK_LIMIT, discard, drawStock, knock, nextHand, other, passOffer, takePile, topOfPile, type LastAction, type Seat } from "../engine/game";
 import { bestArrangement, discardOptions } from "../engine/melds";
 import { PlayingCard } from "./Card";
+import { coachLine } from "./coach";
 import { Dialog, MuteIcon } from "./Dialog";
 import { useFlip } from "./flip";
 import { HowTo } from "./HowTo";
 import { ShowdownDialog } from "./Showdown";
 import { isMuted, setMuted, sfx } from "./sound";
 import { load, save } from "./storage";
-import { BOT_NAME, BOT_SEAT, useGame, type Game } from "./useGame";
+import { BOT_NAME, BOT_SEAT, loadStats, useGame, type Game } from "./useGame";
 
 type SortMode = "melds" | "suit" | "rank";
 const SORT_NAME: Record<SortMode, string> = { melds: "Melds", suit: "Suit", rank: "Rank" };
@@ -57,21 +58,24 @@ function describe(recent: LastAction[], seat: Seat, name: string): string {
     if (a.type === "pass") return "passed";
     if (a.type === "stock") return "drew";
     if (a.type === "take") return `took ${cardLabel(a.card!)}`;
+    if (a.type === "knock") return "knocked";
     return `threw ${cardLabel(a.card!)}`;
   });
   return `${name} ${words.join(" and ")}.`;
 }
 
 export function Table({ initial, onMenu }: { initial: Game; onMenu: () => void }) {
-  const [dialog, setDialog] = useState<"pause" | "howto" | null>(null);
-  const { game, act, restart, botTurn } = useGame(initial, dialog !== null);
+  const [dialog, setDialog] = useState<"pause" | "howto" | "knock" | null>(null);
+  const [tip, setTip] = useState(() => initial.mode === "bot" && !load("gin-rummy.tipSeen", false));
+  const { game, act, restart, botTurn } = useGame(initial, dialog !== null || tip);
   const { state: s, mode, difficulty } = game;
   const [selected, setSelected] = useState<Card | null>(null);
   const [selectedAt, setSelectedAt] = useState(0);
   const [hint, setHint] = useState("");
   const [sort, setSort] = useState<SortMode>(() => load<SortMode>("gin-rummy.sort", "melds"));
   const [mutedNow, setMutedNow] = useState(isMuted());
-  const [tip, setTip] = useState(() => !load("gin-rummy.tipSeen", false));
+  // Advice on every turn until the first hand is finished.
+  const [coaching, setCoaching] = useState(() => initial.mode === "bot" && initial.state.handNumber === 0 && !load("gin-rummy.coached", false) && Object.values(loadStats()).every((r) => r.won + r.lost === 0));
   const [confirmRestart, setConfirmRestart] = useState(false);
   const narrow = useMedia("(max-width: 640px)");
   const root = useRef<HTMLDivElement>(null);
@@ -108,6 +112,10 @@ export function Table({ initial, onMenu }: { initial: Game; onMenu: () => void }
     if (playing) {
       setShowResult(false);
       return;
+    }
+    if (mode === "bot") {
+      save("gin-rummy.coached", true);
+      setCoaching(false);
     }
     const t = setTimeout(() => {
       setShowResult(true);
@@ -164,6 +172,17 @@ export function Table({ initial, onMenu }: { initial: Game; onMenu: () => void }
     setTip(false);
     save("gin-rummy.tipSeen", true);
   };
+  const doKnock = (card: Card) => {
+    save("gin-rummy.knockSeen", true);
+    setDialog(null);
+    act((g) => knock(g, card));
+  };
+  const onKnock = () => {
+    if (!knockWith) return;
+    // The first knock is explained before it happens. Gin needs no second thought.
+    if (knockWith.points > 0 && !load("gin-rummy.knockSeen", false)) setDialog("knock");
+    else doKnock(knockWith.card);
+  };
   const throwCard = (card: Card) => act((g) => discard(g, card));
   const onCard = (card: Card) => {
     if (!myTurn) return;
@@ -195,8 +214,9 @@ export function Table({ initial, onMenu }: { initial: Game; onMenu: () => void }
   };
 
   const rivalDid = describe(s.recent, rival, names[rival]);
+  const knockerName = s.last.seat === 0 && mode === "bot" ? "You knock" : `${names[s.last.seat]} knocks`;
   const prompt = !playing
-    ? ""
+    ? !s.showdown ? "The deck ran out." : s.showdown.kind === "gin" ? "Gin!" : `${knockerName}!`
     : botTurn
       ? s.last.type === "deal"
         ? `${names[1]} gets first pick of the face-up card.`
@@ -208,11 +228,14 @@ export function Table({ initial, onMenu }: { initial: Game; onMenu: () => void }
           : bestKnock
             ? bestKnock.points === 0 ? "You have gin!" : "You can knock, or throw a card and play on."
             : "Throw away one card.";
-  const status = hint || prompt;
+  const coach = coaching && myTurn ? coachLine(s, viewer) : "";
+  const status = hint || coach || prompt;
 
   const rows = narrow && shown.length > 6 ? [shown.slice(0, Math.ceil(shown.length / 2)), shown.slice(Math.ceil(shown.length / 2))] : [shown];
   const canDraw = myTurn && s.phase === "draw";
   const canTake = myTurn && (s.phase === "offer" || (s.phase === "draw" && !s.mustDrawStock));
+  // Keep the old score up until the hands are shown, so it doesn't give the result away.
+  const shownScore = (seat: Seat) => s.scores[seat] - (!playing && !showResult && s.showdown?.winner === seat ? s.showdown.points : 0);
   const toggleMute = () => {
     setMuted(!mutedNow);
     setMutedNow(!mutedNow);
@@ -225,9 +248,9 @@ export function Table({ initial, onMenu }: { initial: Game; onMenu: () => void }
           <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M8 5v14M16 5v14" stroke="currentColor" strokeWidth="3.2" strokeLinecap="round" /></svg>
         </button>
         <div className="score-strip" aria-label="Score, first to 100">
-          <span className={playing && s.turn === 0 ? "is-turn" : ""}>{names[0]} <strong>{s.scores[0]}</strong></span>
+          <span className={playing && s.turn === 0 ? "is-turn" : ""}>{names[0]} <strong>{shownScore(0)}</strong></span>
           <small>to 100</small>
-          <span className={playing && s.turn === 1 ? "is-turn" : ""}>{names[1]} <strong>{s.scores[1]}</strong></span>
+          <span className={playing && s.turn === 1 ? "is-turn" : ""}>{names[1]} <strong>{shownScore(1)}</strong></span>
         </div>
         <button className="icon-btn" onClick={toggleMute} aria-label={mutedNow ? "Turn sound on" : "Mute"} aria-pressed={mutedNow}>
           <MuteIcon muted={mutedNow} />
@@ -264,9 +287,9 @@ export function Table({ initial, onMenu }: { initial: Game; onMenu: () => void }
       </section>
 
       <section className="mine">
-        <p className={`status ${hint ? "is-hint" : ""}`} role="status">{covered ? "" : status}</p>
+        <p className={`status ${hint ? "is-hint" : ""} ${coaching ? "is-coach" : ""}`} role="status">{covered ? "" : status}</p>
         <div className="hand-tools">
-          <span className={`deadwood ${deadwood <= KNOCK_LIMIT ? "is-low" : ""}`}>{covered ? " " : <>Deadwood <strong>{deadwood}</strong>{options.length ? " after throwing" : ""}</>}</span>
+          <span className={`deadwood ${deadwood <= KNOCK_LIMIT ? "is-low" : ""}`}>{covered ? " " : <>Deadwood <strong>{deadwood}</strong>{chosen ? ` without ${cardLabel(chosen.card)}` : options.length ? " after your best throw" : deadwood > KNOCK_LIMIT ? ` · knock at ${KNOCK_LIMIT}` : ""}</>}</span>
           <button className="pill-btn" onClick={() => { const n = NEXT_SORT[sort]; setSort(n); save("gin-rummy.sort", n); }}>Sort: {SORT_NAME[sort]}</button>
         </div>
         <div className="hand">
@@ -288,7 +311,7 @@ export function Table({ initial, onMenu }: { initial: Game; onMenu: () => void }
           {myTurn && s.phase === "offer" && top !== null && (
             <>
               <button className="secondary-btn" onClick={() => act(passOffer)}>Pass</button>
-              <button className="primary-btn" onClick={() => act(takePile)}>Take {cardLabel(top)}</button>
+              <button className="secondary-btn" onClick={() => act(takePile)}>Take {cardLabel(top)}</button>
             </>
           )}
           {canDraw && top !== null && (
@@ -303,8 +326,9 @@ export function Table({ initial, onMenu }: { initial: Game; onMenu: () => void }
                 {chosen ? `Throw ${cardLabel(chosen.card)}` : "Pick a card"}
               </button>
               {knockWith && (
-                <button className="knock-btn" onClick={() => act((g) => knock(g, knockWith.card))} title={`Throws ${cardLabel(knockWith.card)}`}>
+                <button className="knock-btn" onClick={onKnock}>
                   {knockWith.points === 0 ? "Gin!" : `Knock with ${knockWith.points}`}
+                  <small>throwing {cardLabel(knockWith.card)}</small>
                 </button>
               )}
             </>
@@ -314,7 +338,10 @@ export function Table({ initial, onMenu }: { initial: Game; onMenu: () => void }
 
       {tip && mode === "bot" && s.handNumber === 0 && playing && dialog === null && (
         <div className="tip" role="note">
-          <p><strong>Collect sets</strong> (7♣ 7♦ 7♠) <strong>and runs</strong> (4♥ 5♥ 6♥). Everything else is deadwood. Get deadwood to <strong>10 or less</strong>, then knock to score.</p>
+          <div>
+            <p>Collect <strong>sets</strong> (7♣ 7♦ 7♠) and <strong>runs</strong> (4♥ 5♥ 6♥).</p>
+            <p>Cards in neither are <strong>deadwood</strong>. Get it down to <strong>10 points or less</strong> and you can end the hand by knocking.</p>
+          </div>
           <button className="primary-btn" onClick={dismissTip}>Got it</button>
         </div>
       )}
@@ -347,6 +374,22 @@ export function Table({ initial, onMenu }: { initial: Game; onMenu: () => void }
               setDialog(null);
             }}>{confirmRestart ? "Tap again to lose this game and restart" : "Restart game"}</button>
             <button className="secondary-btn wide" onClick={onMenu}>Main menu<small>Your game is saved</small></button>
+          </div>
+        </Dialog>
+      )}
+      {dialog === "knock" && knockWith && (
+        <Dialog className="knock-help" title={`Knock with ${knockWith.points}?`} onClose={() => setDialog(null)}>
+          <div className="howto">
+            <p>You throw {cardLabel(knockWith.card)} and the hand ends. Both hands are turned over.</p>
+            <ul>
+              <li>{names[rival]} may add spare cards to your sets and runs. Those are <strong>lay-offs</strong> and stop counting.</li>
+              <li>If {names[rival]} still has <strong>more than {knockWith.points}</strong> deadwood, you score the difference.</li>
+              <li>If {names[rival]} has <strong>{knockWith.points} or less</strong>, you are <strong>undercut</strong>: {names[rival]} scores the difference plus 25.</li>
+            </ul>
+            <div className="sd-actions">
+              <button className="knock-btn wide" onClick={() => doKnock(knockWith.card)}>Knock</button>
+              <button className="secondary-btn wide" onClick={() => setDialog(null)}>Keep playing</button>
+            </div>
           </div>
         </Dialog>
       )}

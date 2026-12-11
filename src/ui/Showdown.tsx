@@ -1,4 +1,4 @@
-import { type Card } from "../engine/cards";
+import { cardLabel, type Card } from "../engine/cards";
 import { GIN_BONUS, TARGET, UNDERCUT_BONUS, finalTally, other, type GameState, type Seat } from "../engine/game";
 import { PlayingCard } from "./Card";
 import { Dialog } from "./Dialog";
@@ -26,6 +26,26 @@ export function headline(s: GameState, names: Names, mode: "bot" | "pass"): stri
   if (sd.kind === "gin") return you(sd.knocker) ? "Gin! You went gin" : `${names[sd.knocker]} went gin`;
   if (sd.kind === "undercut") return you(sd.winner) ? `You undercut ${names[sd.knocker]}!` : `${names[sd.winner]} undercut ${you(sd.knocker) ? "you" : names[sd.knocker]}`;
   return you(sd.knocker) ? "You knocked and won" : `${names[sd.knocker]} knocked and won`;
+}
+
+/** What happened, in plain words: lay-offs first, since they can decide an undercut. */
+function explain(s: GameState, names: Names, mode: "bot" | "pass"): string {
+  const sd = s.showdown!;
+  const k = sd.knocker;
+  const d = other(k);
+  const you = (seat: Seat) => mode === "bot" && seat === 0;
+  const whose = (seat: Seat) => (you(seat) ? "your" : `${names[seat]}'s`);
+  const out: string[] = [];
+  const cards = sd.defence.layOffs.map((l) => cardLabel(l.card));
+  if (cards.length) {
+    const list = cards.length > 1 ? `${cards.slice(0, -1).join(", ")} and ${cards[cards.length - 1]}` : cards[0];
+    const fit = cards.length > 1 ? "fit" : "fits";
+    out.push(`${you(d) ? "Your" : whose(d)} ${list} ${fit} ${whose(k)} melds, so ${cards.length > 1 ? "they don't" : "it doesn't"} count (${cards.length > 1 ? "lay-offs" : "a lay-off"}).`);
+  }
+  if (sd.kind === "undercut") {
+    out.push(`${names[d]} had ${sd.defence.points} deadwood, no more than ${whose(k)} ${sd.attack.points}, so ${you(d) ? "you win" : `${names[d]} wins`} the hand.`);
+  }
+  return out.join(" ");
 }
 
 function ScoreBars({ s, names }: { s: GameState; names: Names }) {
@@ -63,12 +83,14 @@ export function ShowdownDialog({ s, names, mode, onNext, onNewGame, onMenu }: { 
   const d = other(k);
   const laid = sd.defence.layOffs;
   const attackMelds = sd.attack.melds.map((m, i) => [...m, ...laid.filter((l) => l.meld === i).map((l) => l.card)].sort(byRank));
+  const pts = `${sd.points} ${sd.points === 1 ? "point" : "points"}`;
+  const why = explain(s, names, mode);
   const sum =
     sd.kind === "gin"
-      ? `${GIN_BONUS} for gin + ${sd.defence.points} deadwood = ${sd.points} points`
+      ? `${GIN_BONUS} for gin + ${sd.defence.points} deadwood = ${pts}`
       : sd.kind === "undercut"
-        ? `${sd.attack.points} − ${sd.defence.points} deadwood + ${UNDERCUT_BONUS} for the undercut = ${sd.points} points`
-        : `${sd.defence.points} − ${sd.attack.points} deadwood = ${sd.points} points`;
+        ? `${sd.attack.points} − ${sd.defence.points} deadwood + ${UNDERCUT_BONUS} for the undercut = ${pts}`
+        : `${sd.defence.points} − ${sd.attack.points} deadwood = ${pts}`;
   const tally = over ? finalTally(s) : null;
   const title = tally ? (mode === "bot" && tally.winner === 0 ? "You win the game!" : `${names[tally.winner]} wins the game`) : headline(s, names, mode);
   return (
@@ -93,8 +115,9 @@ export function ShowdownDialog({ s, names, mode, onNext, onNewGame, onMenu }: { 
         </div>
       </section>
       </div>
-      <p className="sd-sum">{sum}{laid.length ? <span className="muted"> (gold-edged cards were laid off)</span> : null}</p>
-      <ScoreBars s={s} names={names} />
+      <p className="sd-sum">{sum}</p>
+      {why && <p className="sd-why">{why}</p>}
+      {!tally && <ScoreBars s={s} names={names} />}
       {tally && (
         <table className="tally">
           <thead><tr><th>Final tally</th><th>{names[0]}</th><th>{names[1]}</th></tr></thead>
@@ -102,6 +125,7 @@ export function ShowdownDialog({ s, names, mode, onNext, onNewGame, onMenu }: { 
           <tfoot><tr><td>Total</td><td>{tally.totals[0]}</td><td>{tally.totals[1]}</td></tr></tfoot>
         </table>
       )}
+      {tally && tally.totals[other(tally.winner)] >= tally.totals[tally.winner] && <p className="sd-why">Bonuses are just for the record: the first to 100 hand points wins.</p>}
       <div className="sd-actions">
         {over ? (
           <>
