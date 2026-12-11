@@ -132,9 +132,11 @@ export function Table({ initial, onMenu }: { initial: Game; onMenu: () => void }
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && dialog === null && playing) setDialog("pause");
+      if (e.key !== "Escape" || dialog !== null || !playing) return;
+      // Or the new dialog's own Escape handler would close it again straight away.
+      e.stopImmediatePropagation();
+      setDialog("pause");
     };
-    // Capture phase, so this runs before a dialog's own Escape handler closes it.
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
   }, [dialog, playing]);
